@@ -50,3 +50,6 @@ keystore.txt
 
 # Local Android/Kotlin junk
 android/.kotlin/
+
+# GitHub Actions (push without workflow OAuth scope)
+.github/workflows/
