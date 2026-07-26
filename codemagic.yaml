@@ -1,0 +1,214 @@
+# Codemagic — Flutter AAB + IPA
+# Подпись Android: только Environment variables (НЕ «Upload keystore» в UI).
+#
+# Обязательные Secure-переменные (группа, напр. store_credentials):
+#   CM_KEYSTORE              — base64 от .jks (одна строка без переносов)
+#   CM_KEYSTORE_PASSWORD     — пароль хранилища
+#   CM_KEY_ALIAS             — alias (у нас: upload)
+#   CM_KEY_PASSWORD          — пароль ключа
+#
+# iOS (Secure):
+#   APP_STORE_CONNECT_PRIVATE_KEY   — File reference на AuthKey_XXXX.p8
+#     (или имя APP_STORE_CONNECT_API_KEY — см. скрипт ниже)
+#   APP_STORE_CONNECT_KEY_IDENTIFIER
+#   APP_STORE_CONNECT_ISSUER_ID
+#
+# Идентификаторы в ЭТОМ репозитории (не путать между собой):
+#   Android applicationId : com.logistics.mobile
+#   iOS bundle id         : com.logistics.logisticsAssistant
+
+workflows:
+  flutter-android-aab:
+    name: Flutter Android App Bundle
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      flutter: stable
+      groups:
+        - store_credentials
+      vars:
+        PACKAGE_NAME: com.logistics.mobile
+        APP_ENV: production
+    scripts:
+      - name: Require modern Codemagic environment
+        script: |
+          set -euo pipefail
+          if [ -z "${CM_BUILD_DIR:-}" ]; then
+            echo "ERROR: CM_BUILD_DIR is missing. Use a current Codemagic builder."
+            exit 1
+          fi
+          if ! command -v keytool >/dev/null 2>&1; then
+            echo "ERROR: keytool not found. Codemagic image is too old."
+            exit 1
+          fi
+          if command -v python3 >/dev/null 2>&1; then
+            python3 - <<'PY'
+          import importlib.metadata
+          import sys
+
+          def parse(v):
+              return tuple(int(p) for p in v.split("+")[0].split(".")[:3])
+
+          try:
+              ver = importlib.metadata.version("codemagic-cli-tools")
+          except importlib.metadata.PackageNotFoundError:
+              print("WARN: codemagic-cli-tools not found; continuing")
+              sys.exit(0)
+          if parse(ver) < (0, 53, 0):
+              print(f"ERROR: Codemagic CLI too old ({ver} < 0.53.0). Update the builder.")
+              sys.exit(1)
+          print(f"codemagic-cli-tools={ver}")
+          PY
+          fi
+
+      - name: Set up keystore
+        script: |-
+          set -euo pipefail
+          : "${CM_KEYSTORE:?ERROR: CM_KEYSTORE is empty. Add base64 keystore in Environment variables (Secure).}"
+          : "${CM_KEYSTORE_PASSWORD:?ERROR: CM_KEYSTORE_PASSWORD is required}"
+          : "${CM_KEY_ALIAS:?ERROR: CM_KEY_ALIAS is required (e.g. upload)}"
+          : "${CM_KEY_PASSWORD:?ERROR: CM_KEY_PASSWORD is required}"
+
+          KEYSTORE_FILE="$CM_BUILD_DIR/android/app/logistics_upload.jks"
+          # Одна сплошная base64-строка → файл .jks (без Upload keystore в UI)
+          echo "$CM_KEYSTORE" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_FILE"
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "ERROR: Decoded keystore is empty. Check CM_KEYSTORE (no spaces/newlines in the value)."
+            exit 1
+          fi
+
+          export CM_KEYSTORE_PATH="$KEYSTORE_FILE"
+          echo "CM_KEYSTORE_PATH=$CM_KEYSTORE_PATH" > "$CM_BUILD_DIR/android/cm_signing.env"
+
+          cat > "$CM_BUILD_DIR/android/key.properties" <<EOF
+          storePassword=$CM_KEYSTORE_PASSWORD
+          keyPassword=$CM_KEY_PASSWORD
+          keyAlias=$CM_KEY_ALIAS
+          storeFile=logistics_upload.jks
+          EOF
+          sed -i.bak 's/^[[:space:]]*//' "$CM_BUILD_DIR/android/key.properties"
+          rm -f "$CM_BUILD_DIR/android/key.properties.bak"
+          echo "Set up keystore: $KEYSTORE_FILE"
+
+      - name: Set up local.properties
+        script: |
+          echo "flutter.sdk=$HOME/programs/flutter" > "$CM_BUILD_DIR/android/local.properties"
+
+      - name: Get Flutter packages
+        script: |
+          flutter pub get
+
+      - name: Build Android App Bundle
+        script: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source "$CM_BUILD_DIR/android/cm_signing.env"
+          export CM_KEYSTORE_PATH
+          export CM_KEYSTORE_PASSWORD CM_KEY_ALIAS CM_KEY_PASSWORD
+          flutter build appbundle --release --dart-define=APP_ENV="${APP_ENV:-production}"
+    artifacts:
+      - build/**/outputs/**/*.aab
+      - build/**/outputs/**/mapping.txt
+
+  flutter-ios-ipa:
+    name: Flutter iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+      groups:
+        - store_credentials
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: com.logistics.logisticsAssistant
+      vars:
+        APP_ENV: production
+        BUNDLE_ID: com.logistics.logisticsAssistant
+    scripts:
+      - name: Require modern Codemagic environment
+        script: |
+          set -euo pipefail
+          if [ -z "${CM_BUILD_DIR:-}" ]; then
+            echo "ERROR: CM_BUILD_DIR is missing. Use a current Codemagic builder."
+            exit 1
+          fi
+          if ! command -v xcode-project >/dev/null 2>&1; then
+            echo "ERROR: xcode-project CLI missing. Codemagic image is too old."
+            exit 1
+          fi
+          if command -v python3 >/dev/null 2>&1; then
+            python3 - <<'PY'
+          import importlib.metadata
+          import sys
+
+          def parse(v):
+              return tuple(int(p) for p in v.split("+")[0].split(".")[:3])
+
+          try:
+              ver = importlib.metadata.version("codemagic-cli-tools")
+          except importlib.metadata.PackageNotFoundError:
+              print("WARN: codemagic-cli-tools not found; continuing")
+              sys.exit(0)
+          if parse(ver) < (0, 53, 0):
+              print(f"ERROR: Codemagic CLI too old ({ver} < 0.53.0). Update the builder.")
+              sys.exit(1)
+          print(f"codemagic-cli-tools={ver}")
+          PY
+          fi
+
+      - name: Check App Store Connect API key variables
+        script: |
+          set -euo pipefail
+          # File reference в UI часто называется APP_STORE_CONNECT_PRIVATE_KEY или APP_STORE_CONNECT_API_KEY
+          KEY_FILE="${APP_STORE_CONNECT_PRIVATE_KEY:-${APP_STORE_CONNECT_API_KEY:-}}"
+          if [ -z "$KEY_FILE" ] || [ ! -f "$KEY_FILE" ]; then
+            echo "ERROR: Add File variable APP_STORE_CONNECT_PRIVATE_KEY (or APP_STORE_CONNECT_API_KEY) with your .p8 file."
+            exit 1
+          fi
+          : "${APP_STORE_CONNECT_KEY_IDENTIFIER:?ERROR: APP_STORE_CONNECT_KEY_IDENTIFIER is required}"
+          : "${APP_STORE_CONNECT_ISSUER_ID:?ERROR: APP_STORE_CONNECT_ISSUER_ID is required}"
+          export APP_STORE_CONNECT_PRIVATE_KEY="$KEY_FILE"
+          echo "App Store Connect key file OK: $KEY_FILE"
+
+      - name: Set up code signing settings on Xcode project
+        script: |
+          xcode-project use-profiles
+
+      - name: Get Flutter packages
+        script: |
+          flutter pub get
+
+      - name: Install CocoaPods
+        script: |
+          find . -name "Podfile" -execdir pod install \;
+
+      - name: Build iOS IPA
+        script: |
+          set -euo pipefail
+          flutter build ipa --release \
+            --dart-define=APP_ENV="${APP_ENV:-production}" \
+            --export-options-plist=/Users/builder/export_options.plist
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+
+  flutter-web:
+    name: Flutter Web
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      flutter: stable
+      vars:
+        APP_ENV: production
+    scripts:
+      - name: Get Flutter packages
+        script: |
+          flutter pub get
+
+      - name: Build Web
+        script: |
+          flutter build web --release --dart-define=APP_ENV="${APP_ENV:-production}"
+    artifacts:
+      - build/web/**/*
